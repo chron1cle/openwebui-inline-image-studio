@@ -1,16 +1,18 @@
 """
 title: Inline Image Studio
 description: Generates and edits images via Qwen-Image-2.1-Turbo and displays them inline right where the tool chip appeared in chat.
-version: 1.0.0
+version: 1.1.0
 """
 
+import asyncio
 import base64
 import html
+import inspect
 import io
 import json
+import os
 import re
 import time
-import urllib.parse
 from typing import Any, Callable, List, Optional
 
 import aiohttp
@@ -204,28 +206,65 @@ def _build_inline_card(
 </html>'''
 
 
+async def _resolve(value: Any) -> Any:
+    """Await `value` if it needs it, otherwise pass it straight through.
+
+    OpenWebUI's model layer went async (Files.* return coroutines), but older
+    builds return the record directly. This keeps the tool working on both.
+    """
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+_FILE_ID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
+
+
 def _extract_file_id(url: str) -> Optional[str]:
-    m = re.search(r"/api/v1/files/([0-9a-fA-F-]{8,})", url or "")
-    return m.group(1) if m else None
+    """Pull a file id out of whatever the model handed us.
 
-
-def _load_image_bytes(url: str) -> Optional[tuple[bytes, str]]:
+    Models pass all three shapes: a bare id, an '/api/v1/files/<id>/content'
+    path, or a fully qualified URL with a query string.
+    """
     if not url:
         return None
+    m = _FILE_ID_RE.search(url)
+    return m.group(0) if m else None
+
+
+async def _load_image_bytes(url: str) -> tuple[bytes, str]:
+    """Return (bytes, mime) for a data URI, a file id, or a files-API URL.
+
+    Raises ValueError naming the reason, so edit_image can report what actually
+    went wrong instead of a bare "could not load".
+    """
+    if not url:
+        raise ValueError("empty image reference")
+
     if url.startswith("data:image/"):
         header, _, b64 = url.partition(",")
         mime = header.split(";")[0].replace("data:", "") or "image/png"
-        return base64.b64decode(b64), mime
+        try:
+            return base64.b64decode(b64), mime
+        except Exception as e:
+            raise ValueError(f"undecodable data URI ({e})")
+
     fid = _extract_file_id(url)
-    if fid:
-        file_rec = Files.get_file_by_id(fid)
-        if file_rec and file_rec.path:
-            local_path = Storage.get_file(file_rec.path)
-            with open(local_path, "rb") as f:
-                raw = f.read()
-            mime = (file_rec.meta or {}).get("content_type") or "image/png"
-            return raw, mime
-    return None
+    if not fid:
+        raise ValueError(f"no file id found in '{url[:120]}'")
+
+    file_rec = await _resolve(Files.get_file_by_id(fid))
+    if not file_rec or not file_rec.path:
+        raise ValueError(f"file '{fid}' not found")
+
+    local_path = Storage.get_file(file_rec.path)
+    if not local_path or not os.path.exists(local_path):
+        raise ValueError(f"stored file '{fid}' is missing on disk")
+
+    with open(local_path, "rb") as f:
+        raw = f.read()
+    mime = (file_rec.meta or {}).get("content_type") or "image/png"
+    return raw, mime
 
 
 def _find_recent_chat_images(messages: Optional[list], files: Optional[list]) -> list[str]:
@@ -260,6 +299,37 @@ def _find_recent_chat_images(messages: Optional[list], files: Optional[list]) ->
             seen.add(u)
             out.append(u)
     return out
+
+
+async def _find_recent_chat_images_async(
+    messages: Optional[list],
+    files: Optional[list],
+    user_id: Optional[str] = None,
+    chat_id: Optional[str] = None,
+    limit: int = 2,
+) -> list[str]:
+    """Same as _find_recent_chat_images, plus a fallback to the images this tool
+    already placed in this chat when nothing is attached to the current turn."""
+    urls = _find_recent_chat_images(messages, files)
+    if urls or not user_id:
+        return urls[:limit]
+
+    try:
+        records = await _resolve(Files.get_files_by_user_id(user_id))
+    except Exception:
+        return []
+
+    found: list[str] = []
+    for rec in sorted(records or [], key=lambda r: getattr(r, "created_at", 0) or 0, reverse=True):
+        meta = rec.meta or {}
+        if not str(meta.get("content_type") or "").startswith("image/"):
+            continue
+        if chat_id and meta.get("chat_id") and meta.get("chat_id") != chat_id:
+            continue
+        found.append(f"/api/v1/files/{rec.id}/content")
+        if len(found) >= limit:
+            break
+    return found
 
 
 class Tools:
@@ -348,8 +418,8 @@ class Tools:
                     if __chat_id__ and __message_id__:
                         meta["chat_id"] = __chat_id__
                         meta["message_id"] = __message_id__
-                    _, file_meta = await upload_image(
-                        __request__, png_bytes, "image/png", meta, user_obj, name="qwen-image"
+                    _, file_meta = await _resolve(
+                        upload_image(__request__, png_bytes, "image/png", meta, user_obj, name="qwen-image")
                     )
                     file_url = str(file_meta.get("url", "")) if isinstance(file_meta, dict) else str(file_meta or "")
                 except Exception:
@@ -390,7 +460,7 @@ class Tools:
                 await __event_emitter__(
                     {"type": "status", "data": {"description": f"Image error: {e}", "done": True}}
                 )
-            return json.dumps({"status": "error", "error": str(e)})
+            return json.dumps({"status": "error", "error": f"{type(e).__name__}: {e}"})
 
     async def edit_image(
         self,
@@ -413,19 +483,36 @@ class Tools:
         :param size: Optional WIDTHxHEIGHT (e.g. '1024x1024'). Omit for default 1024x1024.
         """
         req_size = (size or self.valves.DEFAULT_SIZE).strip()
-        target_urls = list(image_urls or [])
+        target_urls = [u.strip() for u in (image_urls or []) if isinstance(u, str) and u.strip()]
         if not target_urls:
-            target_urls = _find_recent_chat_images(__messages__, __files__)[:2]
+            target_urls = await _find_recent_chat_images_async(
+                __messages__, __files__, (__user__ or {}).get("id"), __chat_id__
+            )
+        target_urls = target_urls[:4]
         if not target_urls:
-            return json.dumps({"status": "error", "error": "No reference image found in chat to edit."})
+            return json.dumps(
+                {
+                    "status": "error",
+                    "error": "No reference image found in chat to edit. Pass image_urls with a file id "
+                    "or an '/api/v1/files/<file_id>/content' path.",
+                }
+            )
 
-        loaded = []
-        for u in target_urls:
-            item = _load_image_bytes(u)
-            if item:
+        results = await asyncio.gather(*[_load_image_bytes(u) for u in target_urls], return_exceptions=True)
+        loaded: list[tuple[bytes, str]] = []
+        failures: list[str] = []
+        for u, item in zip(target_urls, results):
+            if isinstance(item, BaseException):
+                failures.append(f"{u} -> {item}")
+            else:
                 loaded.append(item)
         if not loaded:
-            return json.dumps({"status": "error", "error": f"Could not load reference image(s): {target_urls}"})
+            return json.dumps(
+                {
+                    "status": "error",
+                    "error": "Could not load reference image(s): " + " | ".join(failures)[:400],
+                }
+            )
 
         if __event_emitter__:
             await __event_emitter__(
@@ -469,8 +556,8 @@ class Tools:
                     if __chat_id__ and __message_id__:
                         meta["chat_id"] = __chat_id__
                         meta["message_id"] = __message_id__
-                    _, file_meta = await upload_image(
-                        __request__, png_bytes, "image/png", meta, user_obj, name="qwen-image-edit"
+                    _, file_meta = await _resolve(
+                        upload_image(__request__, png_bytes, "image/png", meta, user_obj, name="qwen-image-edit")
                     )
                     file_url = str(file_meta.get("url", "")) if isinstance(file_meta, dict) else str(file_meta or "")
                 except Exception:
@@ -511,4 +598,4 @@ class Tools:
                 await __event_emitter__(
                     {"type": "status", "data": {"description": f"Image edit error: {e}", "done": True}}
                 )
-            return json.dumps({"status": "error", "error": str(e)})
+            return json.dumps({"status": "error", "error": f"{type(e).__name__}: {e}"})
