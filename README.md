@@ -4,9 +4,11 @@ An [Open WebUI](https://openwebui.com) **tool** that generates and edits images 
 OpenAI-compatible image backend and renders the result **inline, right where the tool chip
 appeared in the chat** — no separate gallery, no markdown image tags for the model to remember.
 
-While the render is running the chip shows a live status line (`Generating image (1024x1024)...`),
-then it becomes a compact card with the image, its prompt, dimensions and render time, plus
-**Expand / Save / Full PNG** actions.
+While the render is running the chip shows a live status line (`Generating image (1024x1024)...`)
+**and a placeholder card of the exact size the finished image will be** — shimmering canvas, the
+requested dimensions, a ticking elapsed timer — so nothing jumps when the image lands. The finished
+card then carries the image, its prompt, dimensions and render time, plus **Expand / Save / Full
+PNG** actions.
 
 ```
 ┌ Inline Image Studio ─ generate_image ─────────────┐
@@ -21,6 +23,13 @@ The tool returns an `(HTMLResponse, dict)` tuple. Open WebUI renders the HTML re
 sandboxed iframe behind the tool chip, and hands the small JSON dict back to the model. The
 `message` field in that dict tells the model the image is already on screen, so it stops trying to
 paste `![](...)` tags into its answer.
+
+To show progress *before* the tool returns, the tool emits its own `embeds` event
+(`{"type": "embeds", "data": {"embeds": [...], "replace": true}}`) with the placeholder, then emits
+the finished card the same way and returns only the JSON dict. `replace: true` matters: Open WebUI
+replaces the live embed list on every event but *appends* to the stored copy, so without it a
+reloaded chat would keep a shimmering placeholder next to the real image. If no event emitter is
+available (tool called outside a chat), the tool falls back to the plain `HTMLResponse` return.
 
 The full-resolution PNG is uploaded through Open WebUI's own `upload_image()` so it lands in the
 normal file store and gets a `/api/v1/files/<id>/content` URL; the inline preview is a downscaled
@@ -85,6 +94,17 @@ When Open WebUI runs in Docker and the image backend runs on the Docker host, us
 | Chip shows the image but **Full PNG** 404s | The upload step failed (storage/permissions); the inline preview still works. |
 
 ## Changelog
+
+### 1.2.0
+
+- **Same-size placeholder while rendering.** `generate_image` and `edit_image` now put a shimmering
+  card on screen immediately, at the requested size's aspect ratio and the preview width, with a
+  ticking elapsed timer. The finished image swaps into that exact spot instead of the chat sitting
+  on an "Exploring generate_image" chip with nothing under it for a minute.
+- The placeholder is cleared on every failure path, so a failed render never leaves a stuck
+  shimmering box behind.
+- Embeds are emitted with `replace: true` so a page reload can't show a placeholder alongside the
+  finished image.
 
 ### 1.1.0
 

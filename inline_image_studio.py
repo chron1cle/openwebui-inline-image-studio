@@ -1,7 +1,7 @@
 """
 title: Inline Image Studio
 description: Generates and edits images via Qwen-Image-2.1-Turbo and displays them inline right where the tool chip appeared in chat.
-version: 1.1.0
+version: 1.2.0
 """
 
 import asyncio
@@ -20,6 +20,7 @@ from fastapi.responses import HTMLResponse
 from PIL import Image
 from pydantic import BaseModel, Field
 
+from open_webui.models.chats import Chats
 from open_webui.models.files import Files
 from open_webui.models.users import UserModel
 from open_webui.routers.images import upload_image
@@ -206,6 +207,194 @@ def _build_inline_card(
 </html>'''
 
 
+def _build_placeholder_card(
+    width: int,
+    height: int,
+    prompt: str,
+    preview_width_px: int,
+    label: str = "Rendering",
+) -> str:
+    """A stand-in the same width and aspect ratio as the card that will replace it,
+    so the chat doesn't jump when the image lands."""
+    safe_prompt = html.escape(prompt.strip())
+    short_prompt = safe_prompt if len(safe_prompt) <= 140 else safe_prompt[:137] + "..."
+
+    return f'''<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark light">
+<style>
+  :root {{
+    color-scheme: dark light;
+    --card-bg: rgba(127, 127, 127, 0.08);
+    --border: rgba(127, 127, 127, 0.22);
+    --text: #e5e7eb;
+    --muted: #9ca3af;
+    --sheen: rgba(127, 127, 127, 0.22);
+    --accent: rgba(130, 150, 255, 0.75);
+  }}
+  @media (prefers-color-scheme: light) {{
+    :root {{ --text: #111827; --muted: #6b7280; }}
+  }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{
+    background: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }}
+  .wrap {{
+    display: inline-block;
+    width: min(100%, {preview_width_px}px);
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: var(--card-bg);
+  }}
+  .canvas {{
+    position: relative;
+    width: 100%;
+    aspect-ratio: {width} / {height};
+    background: linear-gradient(100deg, transparent 20%, var(--sheen) 45%, transparent 70%);
+    background-size: 300% 100%;
+    animation: shimmer 1.6s ease-in-out infinite;
+  }}
+  @keyframes shimmer {{
+    0% {{ background-position: 130% 0; }}
+    100% {{ background-position: -30% 0; }}
+  }}
+  .glyph {{
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--muted);
+    font-size: 12px;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+  }}
+  .track {{
+    position: absolute;
+    left: 0; right: 0; bottom: 0;
+    height: 2px;
+    background: rgba(127, 127, 127, 0.18);
+    overflow: hidden;
+  }}
+  .fill {{
+    position: absolute;
+    top: 0; bottom: 0;
+    width: 40%;
+    background: var(--accent);
+    animation: slide 1.3s ease-in-out infinite;
+  }}
+  @keyframes slide {{
+    0% {{ left: -40%; }}
+    100% {{ left: 100%; }}
+  }}
+  .bar {{
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: var(--muted);
+    border-top: 1px solid var(--border);
+  }}
+  .meta {{
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+  }}
+  .meta strong {{ color: var(--text); font-weight: 600; }}
+</style>
+</head>
+<body>
+  <div id="card" class="wrap">
+    <div class="canvas">
+      <div class="glyph">{width} × {height}</div>
+      <div class="track"><div class="fill"></div></div>
+    </div>
+    <div class="bar">
+      <div class="meta" title="{safe_prompt}"><strong>{html.escape(label)}…</strong> · <span id="elapsed">0.0s</span> · {short_prompt}</div>
+    </div>
+  </div>
+  <script>
+    const card = document.getElementById('card');
+    function reportHeight() {{
+      const h = Math.ceil(card.getBoundingClientRect().height) + 4;
+      window.parent.postMessage({{ type: 'iframe:height', height: h }}, '*');
+    }}
+    if (typeof ResizeObserver !== 'undefined') {{
+      new ResizeObserver(reportHeight).observe(card);
+    }}
+    window.addEventListener('resize', reportHeight);
+    reportHeight();
+
+    const t0 = performance.now();
+    const elapsed = document.getElementById('elapsed');
+    setInterval(() => {{
+      elapsed.textContent = ((performance.now() - t0) / 1000).toFixed(1) + 's';
+    }}, 100);
+  </script>
+</body>
+</html>'''
+
+
+def _parse_size(size: str) -> tuple[int, int]:
+    m = re.match(r"^\s*(\d+)\s*[xX*]\s*(\d+)\s*$", size or "")
+    if m:
+        return int(m.group(1)), int(m.group(2))
+    return 1024, 1024
+
+
+async def _message_embeds(chat_id: str, message_id: str) -> list:
+    """Embeds already rendered on this message (e.g. an earlier image in the turn)."""
+    try:
+        raw = await _resolve(Chats.get_message_metadata(chat_id, message_id, "embeds"))
+    except Exception:
+        return []
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    return raw if isinstance(raw, list) else []
+
+
+async def _show_embed(
+    emitter: Optional[Callable],
+    chat_id: Optional[str],
+    message_id: Optional[str],
+    html_body: str,
+    prior: list,
+) -> bool:
+    """Render html_body as this message's embed right now, ahead of the tool return.
+
+    Open WebUI replaces (not appends) the live embed list on each 'embeds' event, and
+    `replace` keeps the stored copy in step so a reload can't show a stale placeholder.
+    Returns False if we can't drive embeds this way and the caller should fall back to
+    returning the HTMLResponse itself.
+    """
+    if not (emitter and chat_id and message_id):
+        return False
+    try:
+        await emitter({"type": "embeds", "data": {"embeds": [html_body] + prior, "replace": True}})
+        return True
+    except Exception:
+        return False
+
+
+async def _clear_embed(emitter, chat_id, message_id, prior: list) -> None:
+    """Drop the placeholder without leaving anything behind (used on failure paths)."""
+    try:
+        if emitter and chat_id and message_id:
+            await emitter({"type": "embeds", "data": {"embeds": list(prior), "replace": True}})
+    except Exception:
+        pass
+
+
 async def _resolve(value: Any) -> Any:
     """Await `value` if it needs it, otherwise pass it straight through.
 
@@ -384,6 +573,18 @@ class Tools:
                 {"type": "status", "data": {"description": f"Generating image ({req_size})...", "done": False}}
             )
 
+        # Put a same-size placeholder on screen immediately, so the chip has
+        # something under it while the renderer works.
+        pw, ph = _parse_size(req_size)
+        prior = await _message_embeds(__chat_id__, __message_id__) if (__chat_id__ and __message_id__) else []
+        shown = await _show_embed(
+            __event_emitter__,
+            __chat_id__,
+            __message_id__,
+            _build_placeholder_card(pw, ph, prompt, self.valves.PREVIEW_WIDTH_PX, "Generating"),
+            prior,
+        )
+
         t0 = time.perf_counter()
         url = f"{self.valves.IMAGE_API_BASE_URL.rstrip('/')}/images/generations"
         payload = {
@@ -399,6 +600,7 @@ class Tools:
                 async with session.post(url, json=payload) as resp:
                     if resp.status >= 400:
                         err_txt = await resp.text()
+                        await _clear_embed(__event_emitter__, __chat_id__, __message_id__, prior)
                         if __event_emitter__:
                             await __event_emitter__(
                                 {"type": "status", "data": {"description": "Image generation failed", "done": True}}
@@ -445,17 +647,21 @@ class Tools:
                     {"type": "status", "data": {"description": f"Image ready ({elapsed:.1f}s)", "done": True}}
                 )
 
+            result = {
+                "status": "success",
+                "message": "The generated image is now displayed inline right where this tool was called. Do not insert markdown image tags or regenerate it unless the user asks.",
+                "image_url": file_url,
+                "size": f"{w}x{h}",
+                "render_seconds": round(elapsed, 2),
+            }
+            if shown and await _show_embed(__event_emitter__, __chat_id__, __message_id__, card_html, prior):
+                return result
             return (
                 HTMLResponse(content=card_html, headers={"Content-Disposition": "inline"}),
-                {
-                    "status": "success",
-                    "message": "The generated image is now displayed inline right where this tool was called. Do not insert markdown image tags or regenerate it unless the user asks.",
-                    "image_url": file_url,
-                    "size": f"{w}x{h}",
-                    "render_seconds": round(elapsed, 2),
-                },
+                result,
             )
         except Exception as e:
+            await _clear_embed(__event_emitter__, __chat_id__, __message_id__, prior)
             if __event_emitter__:
                 await __event_emitter__(
                     {"type": "status", "data": {"description": f"Image error: {e}", "done": True}}
@@ -519,6 +725,17 @@ class Tools:
                 {"type": "status", "data": {"description": f"Editing image ({req_size})...", "done": False}}
             )
 
+        # Same-size placeholder while the renderer works; see generate_image.
+        pw, ph = _parse_size(req_size)
+        prior = await _message_embeds(__chat_id__, __message_id__) if (__chat_id__ and __message_id__) else []
+        shown = await _show_embed(
+            __event_emitter__,
+            __chat_id__,
+            __message_id__,
+            _build_placeholder_card(pw, ph, prompt, self.valves.PREVIEW_WIDTH_PX, "Editing"),
+            prior,
+        )
+
         t0 = time.perf_counter()
         url = f"{self.valves.IMAGE_API_BASE_URL.rstrip('/')}/images/edits"
 
@@ -537,6 +754,7 @@ class Tools:
                 async with session.post(url, data=form) as resp:
                     if resp.status >= 400:
                         err_txt = await resp.text()
+                        await _clear_embed(__event_emitter__, __chat_id__, __message_id__, prior)
                         if __event_emitter__:
                             await __event_emitter__(
                                 {"type": "status", "data": {"description": "Image edit failed", "done": True}}
@@ -583,17 +801,21 @@ class Tools:
                     {"type": "status", "data": {"description": f"Edited image ready ({elapsed:.1f}s)", "done": True}}
                 )
 
+            result = {
+                "status": "success",
+                "message": "The edited image is now displayed inline right where this tool was called. Do not insert markdown image tags or regenerate it unless the user asks.",
+                "image_url": file_url,
+                "size": f"{w}x{h}",
+                "render_seconds": round(elapsed, 2),
+            }
+            if shown and await _show_embed(__event_emitter__, __chat_id__, __message_id__, card_html, prior):
+                return result
             return (
                 HTMLResponse(content=card_html, headers={"Content-Disposition": "inline"}),
-                {
-                    "status": "success",
-                    "message": "The edited image is now displayed inline right where this tool was called. Do not insert markdown image tags or regenerate it unless the user asks.",
-                    "image_url": file_url,
-                    "size": f"{w}x{h}",
-                    "render_seconds": round(elapsed, 2),
-                },
+                result,
             )
         except Exception as e:
+            await _clear_embed(__event_emitter__, __chat_id__, __message_id__, prior)
             if __event_emitter__:
                 await __event_emitter__(
                     {"type": "status", "data": {"description": f"Image edit error: {e}", "done": True}}
