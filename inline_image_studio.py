@@ -1,0 +1,514 @@
+"""
+title: Inline Image Studio
+description: Generates and edits images via Qwen-Image-2.1-Turbo and displays them inline right where the tool chip appeared in chat.
+version: 1.0.0
+"""
+
+import base64
+import html
+import io
+import json
+import re
+import time
+import urllib.parse
+from typing import Any, Callable, List, Optional
+
+import aiohttp
+from fastapi.responses import HTMLResponse
+from PIL import Image
+from pydantic import BaseModel, Field
+
+from open_webui.models.files import Files
+from open_webui.models.users import UserModel
+from open_webui.routers.images import upload_image
+from open_webui.storage.provider import Storage
+
+
+def _compress_preview(png_bytes: bytes, max_dim: int = 1024, quality: int = 90) -> tuple[str, str, int, int]:
+    img = Image.open(io.BytesIO(png_bytes))
+    orig_w, orig_h = img.size
+    if img.mode not in ("RGB", "RGBA"):
+        img = img.convert("RGB")
+    if max(img.size) > max_dim:
+        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    if img.mode == "RGBA":
+        img.save(buf, format="WEBP", quality=quality, method=4)
+        mime = "image/webp"
+    else:
+        img.save(buf, format="JPEG", quality=quality, optimize=True)
+        mime = "image/jpeg"
+    return base64.b64encode(buf.getvalue()).decode("ascii"), mime, orig_w, orig_h
+
+
+def _build_inline_card(
+    preview_b64: str,
+    preview_mime: str,
+    prompt: str,
+    width: int,
+    height: int,
+    elapsed_s: float,
+    preview_width_px: int,
+    label: str = "Generated",
+    file_url: str = "",
+) -> str:
+    safe_prompt = html.escape(prompt.strip())
+    short_prompt = safe_prompt if len(safe_prompt) <= 140 else safe_prompt[:137] + "..."
+    data_uri = f"data:{preview_mime};base64,{preview_b64}"
+    ext = "webp" if preview_mime == "image/webp" else "jpg"
+    dl_name = f"qwen-image-{int(time.time())}.{ext}"
+    open_btn = (
+        f'<a class="btn" href="{html.escape(str(file_url))}" target="_blank" rel="noopener">Full PNG</a>'
+        if file_url
+        else ""
+    )
+
+    return f'''<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="dark light">
+<style>
+  :root {{
+    color-scheme: dark light;
+    --bg: transparent;
+    --card-bg: rgba(127, 127, 127, 0.08);
+    --border: rgba(127, 127, 127, 0.22);
+    --text: #e5e7eb;
+    --muted: #9ca3af;
+    --btn-bg: rgba(127, 127, 127, 0.16);
+    --btn-hover: rgba(127, 127, 127, 0.28);
+  }}
+  @media (prefers-color-scheme: light) {{
+    :root {{
+      --text: #111827;
+      --muted: #6b7280;
+    }}
+  }}
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{
+    background: var(--bg);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    overflow: hidden;
+  }}
+  .wrap {{
+    display: inline-block;
+    max-width: min(100%, {preview_width_px}px);
+    transition: max-width 0.18s ease;
+    border-radius: 14px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    background: var(--card-bg);
+  }}
+  .wrap.expanded {{
+    max-width: 100%;
+    width: 100%;
+  }}
+  .img-box {{
+    position: relative;
+    cursor: zoom-in;
+    line-height: 0;
+  }}
+  .wrap.expanded .img-box {{
+    cursor: zoom-out;
+  }}
+  img {{
+    width: 100%;
+    height: auto;
+    display: block;
+  }}
+  .bar {{
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: var(--muted);
+    border-top: 1px solid var(--border);
+  }}
+  .meta {{
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    flex: 1;
+  }}
+  .meta strong {{
+    color: var(--text);
+    font-weight: 600;
+  }}
+  .actions {{
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+  }}
+  .btn {{
+    appearance: none;
+    border: 1px solid var(--border);
+    background: var(--btn-bg);
+    color: var(--text);
+    border-radius: 7px;
+    padding: 4px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    text-decoration: none;
+    cursor: pointer;
+  }}
+  .btn:hover {{
+    background: var(--btn-hover);
+  }}
+</style>
+</head>
+<body>
+  <div id="card" class="wrap">
+    <div id="imgbox" class="img-box" title="Click to toggle size">
+      <img id="img" src="{data_uri}" alt="{safe_prompt}" />
+    </div>
+    <div class="bar">
+      <div class="meta" title="{safe_prompt}"><strong>{html.escape(label)}</strong> · {width}×{height} · {elapsed_s:.1f}s · {short_prompt}</div>
+      <div class="actions">
+        <button id="zoomBtn" class="btn" type="button">Expand</button>
+        <a class="btn" href="{data_uri}" download="{dl_name}">Save</a>
+        {open_btn}
+      </div>
+    </div>
+  </div>
+  <script>
+    const card = document.getElementById('card');
+    const img = document.getElementById('img');
+    const imgbox = document.getElementById('imgbox');
+    const zoomBtn = document.getElementById('zoomBtn');
+
+    function reportHeight() {{
+      const h = Math.ceil(card.getBoundingClientRect().height) + 4;
+      window.parent.postMessage({{ type: 'iframe:height', height: h }}, '*');
+    }}
+
+    function toggleExpand() {{
+      const exp = card.classList.toggle('expanded');
+      zoomBtn.textContent = exp ? 'Compact' : 'Expand';
+      requestAnimationFrame(reportHeight);
+      setTimeout(reportHeight, 210);
+    }}
+
+    imgbox.addEventListener('click', toggleExpand);
+    zoomBtn.addEventListener('click', toggleExpand);
+    img.addEventListener('load', reportHeight);
+    if (typeof ResizeObserver !== 'undefined') {{
+      new ResizeObserver(reportHeight).observe(card);
+    }}
+    window.addEventListener('resize', reportHeight);
+    reportHeight();
+  </script>
+</body>
+</html>'''
+
+
+def _extract_file_id(url: str) -> Optional[str]:
+    m = re.search(r"/api/v1/files/([0-9a-fA-F-]{8,})", url or "")
+    return m.group(1) if m else None
+
+
+def _load_image_bytes(url: str) -> Optional[tuple[bytes, str]]:
+    if not url:
+        return None
+    if url.startswith("data:image/"):
+        header, _, b64 = url.partition(",")
+        mime = header.split(";")[0].replace("data:", "") or "image/png"
+        return base64.b64decode(b64), mime
+    fid = _extract_file_id(url)
+    if fid:
+        file_rec = Files.get_file_by_id(fid)
+        if file_rec and file_rec.path:
+            local_path = Storage.get_file(file_rec.path)
+            with open(local_path, "rb") as f:
+                raw = f.read()
+            mime = (file_rec.meta or {}).get("content_type") or "image/png"
+            return raw, mime
+    return None
+
+
+def _find_recent_chat_images(messages: Optional[list], files: Optional[list]) -> list[str]:
+    urls: list[str] = []
+    for f in files or []:
+        if isinstance(f, dict):
+            u = f.get("url") or (f.get("file", {}) or {}).get("id")
+            if isinstance(u, str):
+                if not u.startswith(("http", "/", "data:")):
+                    u = f"/api/v1/files/{u}/content"
+                urls.append(u)
+    for msg in reversed(messages or []):
+        if not isinstance(msg, dict):
+            continue
+        for f in msg.get("files") or []:
+            if isinstance(f, dict) and f.get("url"):
+                urls.append(f["url"])
+        content = msg.get("content")
+        if isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "image_url":
+                    iu = (part.get("image_url") or {}).get("url")
+                    if iu:
+                        urls.append(iu)
+        if urls:
+            break
+    # deduplicate preserving order
+    seen = set()
+    out = []
+    for u in urls:
+        if u not in seen:
+            seen.add(u)
+            out.append(u)
+    return out
+
+
+class Tools:
+    class Valves(BaseModel):
+        IMAGE_API_BASE_URL: str = Field(
+            default="http://host.docker.internal:8733/v1",
+            description="OpenAI-compatible image backend base URL",
+        )
+        MODEL_ID: str = Field(
+            default="Qwen-Image-2.1-Turbo",
+            description="Model name sent to the image backend",
+        )
+        DEFAULT_SIZE: str = Field(
+            default="1024x1024",
+            description="Default WIDTHxHEIGHT size",
+        )
+        TIMEOUT_SECONDS: int = Field(
+            default=300,
+            description="HTTP timeout per image request in seconds",
+        )
+        PREVIEW_WIDTH_PX: int = Field(
+            default=480,
+            description="Default inline image card width in pixels (click to expand)",
+        )
+        PREVIEW_JPEG_QUALITY: int = Field(
+            default=90,
+            description="Preview compression quality for inline embed",
+        )
+
+    def __init__(self):
+        self.valves = self.Valves()
+
+    async def generate_image(
+        self,
+        prompt: str,
+        size: Optional[str] = None,
+        __request__: Any = None,
+        __user__: Optional[dict] = None,
+        __event_emitter__: Optional[Callable] = None,
+        __chat_id__: Optional[str] = None,
+        __message_id__: Optional[str] = None,
+    ) -> Any:
+        """
+        Generate an image from a detailed text prompt and display it inline right here in the conversation.
+
+        :param prompt: Detailed description of the image to generate.
+        :param size: Optional WIDTHxHEIGHT (e.g. '1024x1024', '1280x768', '768x1280'). Omit for default 1024x1024.
+        """
+        req_size = (size or self.valves.DEFAULT_SIZE).strip()
+        if __event_emitter__:
+            await __event_emitter__(
+                {"type": "status", "data": {"description": f"Generating image ({req_size})...", "done": False}}
+            )
+
+        t0 = time.perf_counter()
+        url = f"{self.valves.IMAGE_API_BASE_URL.rstrip('/')}/images/generations"
+        payload = {
+            "model": self.valves.MODEL_ID,
+            "prompt": prompt,
+            "size": req_size,
+            "n": 1,
+        }
+
+        try:
+            timeout = aiohttp.ClientTimeout(total=self.valves.TIMEOUT_SECONDS)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, json=payload) as resp:
+                    if resp.status >= 400:
+                        err_txt = await resp.text()
+                        if __event_emitter__:
+                            await __event_emitter__(
+                                {"type": "status", "data": {"description": "Image generation failed", "done": True}}
+                            )
+                        return json.dumps({"status": "error", "http_status": resp.status, "detail": err_txt[:400]})
+                    data = await resp.json()
+
+            b64_png = data["data"][0]["b64_json"]
+            png_bytes = base64.b64decode(b64_png)
+            elapsed = time.perf_counter() - t0
+
+            file_url = ""
+            if __request__ is not None and __user__:
+                try:
+                    user_obj = UserModel(**__user__)
+                    meta = {"prompt": prompt, "model": self.valves.MODEL_ID}
+                    if __chat_id__ and __message_id__:
+                        meta["chat_id"] = __chat_id__
+                        meta["message_id"] = __message_id__
+                    _, file_meta = await upload_image(
+                        __request__, png_bytes, "image/png", meta, user_obj, name="qwen-image"
+                    )
+                    file_url = str(file_meta.get("url", "")) if isinstance(file_meta, dict) else str(file_meta or "")
+                except Exception:
+                    file_url = ""
+
+            prev_b64, prev_mime, w, h = _compress_preview(
+                png_bytes, max_dim=1024, quality=self.valves.PREVIEW_JPEG_QUALITY
+            )
+            card_html = _build_inline_card(
+                preview_b64=prev_b64,
+                preview_mime=prev_mime,
+                prompt=prompt,
+                width=w,
+                height=h,
+                elapsed_s=elapsed,
+                preview_width_px=self.valves.PREVIEW_WIDTH_PX,
+                label="Generated",
+                file_url=file_url,
+            )
+
+            if __event_emitter__:
+                await __event_emitter__(
+                    {"type": "status", "data": {"description": f"Image ready ({elapsed:.1f}s)", "done": True}}
+                )
+
+            return (
+                HTMLResponse(content=card_html, headers={"Content-Disposition": "inline"}),
+                {
+                    "status": "success",
+                    "message": "The generated image is now displayed inline right where this tool was called. Do not insert markdown image tags or regenerate it unless the user asks.",
+                    "image_url": file_url,
+                    "size": f"{w}x{h}",
+                    "render_seconds": round(elapsed, 2),
+                },
+            )
+        except Exception as e:
+            if __event_emitter__:
+                await __event_emitter__(
+                    {"type": "status", "data": {"description": f"Image error: {e}", "done": True}}
+                )
+            return json.dumps({"status": "error", "error": str(e)})
+
+    async def edit_image(
+        self,
+        prompt: str,
+        image_urls: Optional[List[str]] = None,
+        size: Optional[str] = None,
+        __request__: Any = None,
+        __user__: Optional[dict] = None,
+        __event_emitter__: Optional[Callable] = None,
+        __chat_id__: Optional[str] = None,
+        __message_id__: Optional[str] = None,
+        __messages__: Optional[list] = None,
+        __files__: Optional[list] = None,
+    ) -> Any:
+        """
+        Edit one or more existing images from the conversation according to a text prompt and display the edited image inline.
+
+        :param prompt: Instructions describing how to edit or combine the reference image(s).
+        :param image_urls: Optional list of image URLs (e.g. '/api/v1/files/.../content'). If omitted, uses the most recent image(s) in chat.
+        :param size: Optional WIDTHxHEIGHT (e.g. '1024x1024'). Omit for default 1024x1024.
+        """
+        req_size = (size or self.valves.DEFAULT_SIZE).strip()
+        target_urls = list(image_urls or [])
+        if not target_urls:
+            target_urls = _find_recent_chat_images(__messages__, __files__)[:2]
+        if not target_urls:
+            return json.dumps({"status": "error", "error": "No reference image found in chat to edit."})
+
+        loaded = []
+        for u in target_urls:
+            item = _load_image_bytes(u)
+            if item:
+                loaded.append(item)
+        if not loaded:
+            return json.dumps({"status": "error", "error": f"Could not load reference image(s): {target_urls}"})
+
+        if __event_emitter__:
+            await __event_emitter__(
+                {"type": "status", "data": {"description": f"Editing image ({req_size})...", "done": False}}
+            )
+
+        t0 = time.perf_counter()
+        url = f"{self.valves.IMAGE_API_BASE_URL.rstrip('/')}/images/edits"
+
+        try:
+            form = aiohttp.FormData()
+            form.add_field("model", self.valves.MODEL_ID)
+            form.add_field("prompt", prompt)
+            form.add_field("size", req_size)
+            form.add_field("n", "1")
+            for idx, (raw, mime) in enumerate(loaded):
+                ext = "png" if "png" in mime else "jpg"
+                form.add_field("image[]", raw, filename=f"ref_{idx}.{ext}", content_type=mime)
+
+            timeout = aiohttp.ClientTimeout(total=self.valves.TIMEOUT_SECONDS)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, data=form) as resp:
+                    if resp.status >= 400:
+                        err_txt = await resp.text()
+                        if __event_emitter__:
+                            await __event_emitter__(
+                                {"type": "status", "data": {"description": "Image edit failed", "done": True}}
+                            )
+                        return json.dumps({"status": "error", "http_status": resp.status, "detail": err_txt[:400]})
+                    data = await resp.json()
+
+            b64_png = data["data"][0]["b64_json"]
+            png_bytes = base64.b64decode(b64_png)
+            elapsed = time.perf_counter() - t0
+
+            file_url = ""
+            if __request__ is not None and __user__:
+                try:
+                    user_obj = UserModel(**__user__)
+                    meta = {"prompt": prompt, "model": self.valves.MODEL_ID, "edited_from": target_urls}
+                    if __chat_id__ and __message_id__:
+                        meta["chat_id"] = __chat_id__
+                        meta["message_id"] = __message_id__
+                    _, file_meta = await upload_image(
+                        __request__, png_bytes, "image/png", meta, user_obj, name="qwen-image-edit"
+                    )
+                    file_url = str(file_meta.get("url", "")) if isinstance(file_meta, dict) else str(file_meta or "")
+                except Exception:
+                    file_url = ""
+
+            prev_b64, prev_mime, w, h = _compress_preview(
+                png_bytes, max_dim=1024, quality=self.valves.PREVIEW_JPEG_QUALITY
+            )
+            card_html = _build_inline_card(
+                preview_b64=prev_b64,
+                preview_mime=prev_mime,
+                prompt=prompt,
+                width=w,
+                height=h,
+                elapsed_s=elapsed,
+                preview_width_px=self.valves.PREVIEW_WIDTH_PX,
+                label="Edited",
+                file_url=file_url,
+            )
+
+            if __event_emitter__:
+                await __event_emitter__(
+                    {"type": "status", "data": {"description": f"Edited image ready ({elapsed:.1f}s)", "done": True}}
+                )
+
+            return (
+                HTMLResponse(content=card_html, headers={"Content-Disposition": "inline"}),
+                {
+                    "status": "success",
+                    "message": "The edited image is now displayed inline right where this tool was called. Do not insert markdown image tags or regenerate it unless the user asks.",
+                    "image_url": file_url,
+                    "size": f"{w}x{h}",
+                    "render_seconds": round(elapsed, 2),
+                },
+            )
+        except Exception as e:
+            if __event_emitter__:
+                await __event_emitter__(
+                    {"type": "status", "data": {"description": f"Image edit error: {e}", "done": True}}
+                )
+            return json.dumps({"status": "error", "error": str(e)})
