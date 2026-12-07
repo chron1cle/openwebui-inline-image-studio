@@ -1,7 +1,7 @@
 """
 title: Inline Image Studio
 description: Generates and edits images via Qwen-Image-2.1-Turbo and displays them inline right where the tool chip appeared in chat.
-version: 1.2.0
+version: 1.3.0
 """
 
 import asyncio
@@ -51,20 +51,13 @@ def _build_inline_card(
     width: int,
     height: int,
     elapsed_s: float,
-    preview_width_px: int,
     label: str = "Generated",
-    file_url: str = "",
 ) -> str:
     safe_prompt = html.escape(prompt.strip())
     short_prompt = safe_prompt if len(safe_prompt) <= 140 else safe_prompt[:137] + "..."
     data_uri = f"data:{preview_mime};base64,{preview_b64}"
     ext = "webp" if preview_mime == "image/webp" else "jpg"
     dl_name = f"qwen-image-{int(time.time())}.{ext}"
-    open_btn = (
-        f'<a class="btn" href="{html.escape(str(file_url))}" target="_blank" rel="noopener">Full PNG</a>'
-        if file_url
-        else ""
-    )
 
     return f'''<!doctype html>
 <html>
@@ -74,52 +67,45 @@ def _build_inline_card(
 <style>
   :root {{
     color-scheme: dark light;
-    --bg: transparent;
     --card-bg: rgba(127, 127, 127, 0.08);
     --border: rgba(127, 127, 127, 0.22);
     --text: #e5e7eb;
     --muted: #9ca3af;
     --btn-bg: rgba(127, 127, 127, 0.16);
-    --btn-hover: rgba(127, 127, 127, 0.28);
+    --btn-hover: rgba(127, 127, 127, 0.30);
+    --scrim: rgba(6, 7, 10, 0.92);
   }}
   @media (prefers-color-scheme: light) {{
-    :root {{
-      --text: #111827;
-      --muted: #6b7280;
-    }}
+    :root {{ --text: #111827; --muted: #6b7280; --scrim: rgba(18, 18, 22, 0.88); }}
   }}
   * {{ box-sizing: border-box; margin: 0; padding: 0; }}
   html, body {{
-    background: var(--bg);
+    background: transparent;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
     overflow: hidden;
   }}
   .wrap {{
-    display: inline-block;
-    max-width: min(100%, {preview_width_px}px);
-    transition: max-width 0.18s ease;
+    width: 100%;
     border-radius: 14px;
     overflow: hidden;
     border: 1px solid var(--border);
     background: var(--card-bg);
   }}
-  .wrap.expanded {{
-    max-width: 100%;
-    width: 100%;
+  .img-box {{ position: relative; cursor: zoom-in; line-height: 0; }}
+  .img-box img {{ width: 100%; height: auto; display: block; }}
+  .hint {{
+    position: absolute;
+    right: 10px; bottom: 10px;
+    padding: 4px 9px;
+    font-size: 11px;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.62);
+    border-radius: 999px;
+    opacity: 0;
+    transition: opacity 0.15s ease;
+    pointer-events: none;
   }}
-  .img-box {{
-    position: relative;
-    cursor: zoom-in;
-    line-height: 0;
-  }}
-  .wrap.expanded .img-box {{
-    cursor: zoom-out;
-  }}
-  img {{
-    width: 100%;
-    height: auto;
-    display: block;
-  }}
+  .img-box:hover .hint {{ opacity: 1; }}
   .bar {{
     display: flex;
     align-items: center;
@@ -130,21 +116,9 @@ def _build_inline_card(
     color: var(--muted);
     border-top: 1px solid var(--border);
   }}
-  .meta {{
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    flex: 1;
-  }}
-  .meta strong {{
-    color: var(--text);
-    font-weight: 600;
-  }}
-  .actions {{
-    display: flex;
-    gap: 6px;
-    flex-shrink: 0;
-  }}
+  .meta {{ overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }}
+  .meta strong {{ color: var(--text); font-weight: 600; }}
+  .actions {{ display: flex; gap: 6px; flex-shrink: 0; }}
   .btn {{
     appearance: none;
     border: 1px solid var(--border);
@@ -156,52 +130,112 @@ def _build_inline_card(
     font-weight: 500;
     text-decoration: none;
     cursor: pointer;
+    font-family: inherit;
   }}
-  .btn:hover {{
-    background: var(--btn-hover);
+  .btn:hover {{ background: var(--btn-hover); }}
+  /* Viewer: fills the iframe, which is grown to viewport height while open. */
+  #viewer {{
+    position: fixed;
+    inset: 0;
+    display: none;
+    flex-direction: column;
+    background: var(--scrim);
+    z-index: 10;
+  }}
+  #viewer.open {{ display: flex; }}
+  #viewer .vbar {{
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    font-size: 12px;
+    color: #cbd5e1;
+    flex-shrink: 0;
+  }}
+  #viewer .vspacer {{ flex: 1; }}
+  #viewer .btn {{
+    color: #f3f4f6;
+    background: rgba(255, 255, 255, 0.14);
+    border-color: rgba(255, 255, 255, 0.26);
+  }}
+  #viewer .btn:hover {{ background: rgba(255, 255, 255, 0.26); }}
+  #viewer .stage {{ flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; padding: 4px 10px; }}
+  #viewer .stage img {{ max-width: 100%; max-height: 100%; object-fit: contain; }}
+  #viewer .vcap {{
+    padding: 6px 16px 12px;
+    font-size: 12px;
+    color: #9ca3af;
+    text-align: center;
+    flex-shrink: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }}
 </style>
 </head>
 <body>
   <div id="card" class="wrap">
-    <div id="imgbox" class="img-box" title="Click to toggle size">
-      <img id="img" src="{data_uri}" alt="{safe_prompt}" />
+    <div id="imgbox" class="img-box" title="Click for full size">
+      <img id="img" src="{data_uri}" alt="{safe_prompt}">
+      <span class="hint">Full size</span>
     </div>
     <div class="bar">
       <div class="meta" title="{safe_prompt}"><strong>{html.escape(label)}</strong> · {width}×{height} · {elapsed_s:.1f}s · {short_prompt}</div>
       <div class="actions">
-        <button id="zoomBtn" class="btn" type="button">Expand</button>
-        <a class="btn" href="{data_uri}" download="{dl_name}">Save</a>
-        {open_btn}
+        <button id="openBtn" class="btn" type="button">Full size</button>
+        <a class="btn" href="{data_uri}" download="{dl_name}">Download</a>
       </div>
     </div>
   </div>
+
+  <div id="viewer" aria-hidden="true" role="dialog" aria-label="Full size image">
+    <div class="vbar">
+      <span>{width}×{height}</span>
+      <span class="vspacer"></span>
+      <a class="btn" href="{data_uri}" download="{dl_name}">Download</a>
+      <button id="closeBtn" class="btn" type="button">Close</button>
+    </div>
+    <div class="stage"><img src="{data_uri}" alt="{safe_prompt}"></div>
+    <div class="vcap">{short_prompt}</div>
+  </div>
+
   <script>
     const card = document.getElementById('card');
     const img = document.getElementById('img');
-    const imgbox = document.getElementById('imgbox');
-    const zoomBtn = document.getElementById('zoomBtn');
+    const viewer = document.getElementById('viewer');
+    const NATURAL_H = {height};
 
-    function reportHeight() {{
-      const h = Math.ceil(card.getBoundingClientRect().height) + 4;
-      window.parent.postMessage({{ type: 'iframe:height', height: h }}, '*');
+    function setHeight(h) {{
+      window.parent.postMessage({{ type: 'iframe:height', height: Math.ceil(h) }}, '*');
+    }}
+    function cardHeight() {{
+      return card.getBoundingClientRect().height + 4;
+    }}
+    function openViewer() {{
+      viewer.classList.add('open');
+      viewer.setAttribute('aria-hidden', 'false');
+      // The iframe is the only canvas we have: grow it so the viewer has room.
+      const want = Math.min(Math.max(NATURAL_H + 110, 460), 1400);
+      setHeight(Math.max(want, cardHeight()));
+    }}
+    function closeViewer() {{
+      viewer.classList.remove('open');
+      viewer.setAttribute('aria-hidden', 'true');
+      setHeight(cardHeight());
     }}
 
-    function toggleExpand() {{
-      const exp = card.classList.toggle('expanded');
-      zoomBtn.textContent = exp ? 'Compact' : 'Expand';
-      requestAnimationFrame(reportHeight);
-      setTimeout(reportHeight, 210);
-    }}
+    document.getElementById('imgbox').addEventListener('click', openViewer);
+    document.getElementById('openBtn').addEventListener('click', openViewer);
+    document.getElementById('closeBtn').addEventListener('click', closeViewer);
+    viewer.addEventListener('click', (e) => {{ if (e.target === viewer) closeViewer(); }});
+    document.addEventListener('keydown', (e) => {{ if (e.key === 'Escape') closeViewer(); }});
 
-    imgbox.addEventListener('click', toggleExpand);
-    zoomBtn.addEventListener('click', toggleExpand);
-    img.addEventListener('load', reportHeight);
+    img.addEventListener('load', () => setHeight(cardHeight()));
     if (typeof ResizeObserver !== 'undefined') {{
-      new ResizeObserver(reportHeight).observe(card);
+      new ResizeObserver(() => {{ if (!viewer.classList.contains('open')) setHeight(cardHeight()); }}).observe(card);
     }}
-    window.addEventListener('resize', reportHeight);
-    reportHeight();
+    window.addEventListener('resize', () => setHeight(viewer.classList.contains('open') ? Math.max(NATURAL_H + 110, cardHeight()) : cardHeight()));
+    setHeight(cardHeight());
   </script>
 </body>
 </html>'''
@@ -211,10 +245,9 @@ def _build_placeholder_card(
     width: int,
     height: int,
     prompt: str,
-    preview_width_px: int,
     label: str = "Rendering",
 ) -> str:
-    """A stand-in the same width and aspect ratio as the card that will replace it,
+    """A stand-in at the same width and aspect ratio as the card that replaces it,
     so the chat doesn't jump when the image lands."""
     safe_prompt = html.escape(prompt.strip())
     short_prompt = safe_prompt if len(safe_prompt) <= 140 else safe_prompt[:137] + "..."
@@ -244,8 +277,7 @@ def _build_placeholder_card(
     overflow: hidden;
   }}
   .wrap {{
-    display: inline-block;
-    width: min(100%, {preview_width_px}px);
+    width: 100%;
     border-radius: 14px;
     overflow: hidden;
     border: 1px solid var(--border);
@@ -340,8 +372,6 @@ def _build_placeholder_card(
   </script>
 </body>
 </html>'''
-
-
 def _parse_size(size: str) -> tuple[int, int]:
     m = re.match(r"^\s*(\d+)\s*[xX*]\s*(\d+)\s*$", size or "")
     if m:
@@ -539,10 +569,6 @@ class Tools:
             default=300,
             description="HTTP timeout per image request in seconds",
         )
-        PREVIEW_WIDTH_PX: int = Field(
-            default=480,
-            description="Default inline image card width in pixels (click to expand)",
-        )
         PREVIEW_JPEG_QUALITY: int = Field(
             default=90,
             description="Preview compression quality for inline embed",
@@ -581,7 +607,7 @@ class Tools:
             __event_emitter__,
             __chat_id__,
             __message_id__,
-            _build_placeholder_card(pw, ph, prompt, self.valves.PREVIEW_WIDTH_PX, "Generating"),
+            _build_placeholder_card(pw, ph, prompt, "Generating"),
             prior,
         )
 
@@ -628,7 +654,7 @@ class Tools:
                     file_url = ""
 
             prev_b64, prev_mime, w, h = _compress_preview(
-                png_bytes, max_dim=1024, quality=self.valves.PREVIEW_JPEG_QUALITY
+                png_bytes, max_dim=1280, quality=self.valves.PREVIEW_JPEG_QUALITY
             )
             card_html = _build_inline_card(
                 preview_b64=prev_b64,
@@ -637,9 +663,7 @@ class Tools:
                 width=w,
                 height=h,
                 elapsed_s=elapsed,
-                preview_width_px=self.valves.PREVIEW_WIDTH_PX,
                 label="Generated",
-                file_url=file_url,
             )
 
             if __event_emitter__:
@@ -732,7 +756,7 @@ class Tools:
             __event_emitter__,
             __chat_id__,
             __message_id__,
-            _build_placeholder_card(pw, ph, prompt, self.valves.PREVIEW_WIDTH_PX, "Editing"),
+            _build_placeholder_card(pw, ph, prompt, "Editing"),
             prior,
         )
 
@@ -782,7 +806,7 @@ class Tools:
                     file_url = ""
 
             prev_b64, prev_mime, w, h = _compress_preview(
-                png_bytes, max_dim=1024, quality=self.valves.PREVIEW_JPEG_QUALITY
+                png_bytes, max_dim=1280, quality=self.valves.PREVIEW_JPEG_QUALITY
             )
             card_html = _build_inline_card(
                 preview_b64=prev_b64,
@@ -791,9 +815,7 @@ class Tools:
                 width=w,
                 height=h,
                 elapsed_s=elapsed,
-                preview_width_px=self.valves.PREVIEW_WIDTH_PX,
                 label="Edited",
-                file_url=file_url,
             )
 
             if __event_emitter__:
